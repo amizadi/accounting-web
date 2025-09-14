@@ -1,0 +1,225 @@
+شرح کلی (Goal):
+یک ماژول کامل «حقوق و دستمزد» برای یک داشبورد وب بسازید. پروژه باید حرفه‌ای، چندلایه، امن و ریسپانسیو باشد و از PostgreSQL (Supabase) استفاده کند. اگر جداول/فیلد‌ها در دیتابیس وجود دارند، از آن‌ها استفاده شود؛ در غیر این صورت مایگریشن ساخته و جداول ایجاد شوند.
+
+محیط پیشنهادی (اجباری نیست اما توصیه می‌شود):
+- Frontend: React + TypeScript + Vite + Tailwind CSS (RTL support) + React Query (or SWR) + react-hook-form + Headless UI (modals)
+- Backend: Node.js + TypeScript + Fastify (یا Express) + Prisma ORM (Prisma برای introspect + migrate بسیار مناسب است)
+- Auth: JWT sessions + role-based (roles: admin, hr, viewer)
+- DB: PostgreSQL (Supabase). استفاده از Prisma CLI: `prisma db pull` برای بررسی جداول موجود و در صورت عدم وجود `prisma migrate deploy` برای ایجاد مایگریشن‌ها.
+- Storage: فایل‌ها (عکس پرسنل، مدارک) در Supabase Storage یا پوشهٔ امن روی سرور؛ متادیتا در DB.
+- Deployment: Replit-ready (scripts در package.json مثل `dev`, `build`, `start`, `migrate`)
+
+اطلاعات اتصال دیتابیس (همان‌طور که ارسال شده — لطفاً این مقدار را **در .env** و **config/db.json.enc** (رمزنگاری) ذخیره کنید و **آن را در گیت کامیت نکنید**):
+POSTGRES_CONN=postgresql://postgres.bgupcpjylsdaxiahxznb:1OZ6uxnU5oZiXG9K@aws-1-us-east-2.pooler.supabase.com:6543/postgres
+
+یا به صورت JSON:
+{
+  "type": "postgresql",
+  "host": "aws-1-us-east-2.pooler.supabase.com",
+  "port": 6543,
+  "user": "postgres.bgupcpjylsdaxiahxznb",
+  "password": "1OZ6uxnU5oZiXG9K",
+  "database": "postgres"
+}
+
+نکات امنیتی:
+- هرگز credential را در ریپازیتوری عمومی نپوشانید. `.env` باید در `.gitignore` باشد و config/json فقط به‌صورت رمزنگاری‌شده ذخیره شود.
+- endpoint های مدیریتی (migrations, seed) فقط در محیط dev یا برای admin اجرا شوند.
+
+ساختار دیتابیس پیشنهادی (پرایمری اسکیمای ساده — برای Prisma یا SQL):
+
+1) users (برای auth)
+- id UUID PK
+- email varchar unique
+- password_hash varchar
+- role enum('admin','hr','viewer')
+- created_at, updated_at
+
+2) fiscal_years
+- id UUID
+- name varchar
+- start_date date (ISO)
+- end_date date
+- months_count int (1..12)
+- created_by UUID -> users.id
+
+3) fiscal_calendar_months
+- id UUID
+- fiscal_year_id FK
+- month_index int (1..12)
+- name varchar (قابل تغییر توسط کاربر، پیش‌فرض: فروردین، اردیبهشت، ...)
+- days_count int
+- holidays date[] (لیست تاریخ‌ها یا جدول جداگانه)
+- working_minutes_per_day int (مثلا 440 یا 540) — قابل تنظیم
+- created_at
+
+4) employees
+- id UUID
+- personnel_no varchar unique
+- first_name varchar
+- last_name varchar
+- national_id char(10) unique
+- birth_date date
+- shenasnameh_no varchar
+- father_name varchar
+- gender enum('male','female','other')
+- military_status varchar (nullable) — only for male
+- birthplace varchar
+- photo_url varchar
+- phone_mobile varchar
+- phone_home varchar
+- email varchar
+- address text
+- postal_code varchar
+- education varchar
+- institution varchar
+- field_of_study varchar
+- skills text
+- experience_years int
+- hire_date date
+- termination_date date (nullable)
+- job_title varchar
+- bank_account_no varchar
+- bank_name varchar
+- marital_status varchar
+- children_count int
+- insurance_no varchar
+- documents jsonb (هر مدرک: {type, file_url, uploaded_at})
+- active boolean default true
+- created_at, updated_at
+
+5) payroll_items_meta (تعاریف آیتم‌های حقوقی)
+- id UUID
+- code varchar unique
+- title varchar
+- calculation_formula text (شرح فرمول یا expression DSL)
+- type enum('earning','deduction','other')
+- editable boolean
+- created_at
+
+6) contracts / orders (احکام)
+- id UUID
+- employee_id FK
+- order_date date
+- order_number varchar
+- items jsonb [{ item_id, amount, calc_base }]
+- created_by
+- status
+
+7) worktime_entries
+- id UUID
+- employee_id FK
+- month_year (e.g., '2025-06') or month_index + fiscal_year_id
+- period_start date
+- period_end date
+- working_days int
+- working_minutes_total int
+- overtime_minutes int
+- underwork_minutes int
+- leave_minutes_used int
+- leave_minutes_unused int
+- lunch_break_minutes int
+- notes text
+- created_at
+
+8) payroll_runs / payroll_records (لیست حقوق و فیش)
+- id UUID
+- employee_id FK
+- run_date date
+- run_month int / fiscal_year_id
+- items jsonb [{item_id, title, amount, base, type}]
+- gross_amount numeric
+- total_deductions numeric
+- net_pay numeric
+- pay_date date
+- pdf_url varchar
+- created_at
+
+9) audit_logs, attachments, settings (global config, default working minutes, monthly leave minutes (default 1000))
+
+الگوریتم/منطق محاسبه (بر اساس کد VB که فرستادید — پیاده‌سازی JS/TS):
+- تابعی بنویسید: `calculateMonthlyWork(params)` که پارامترها:
+  - monthIndex (1..12)، fiscalYearId
+  - designated_valid_work_minutes_for_month (computed from fiscal_calendar_months: (days_count - holidays_count) * working_minutes_per_day)
+  - employee_work_minutes_after_breaks = input (workHours*60 + workMinutes) - lunchBreakMinutes
+  - totalAbsenceMinutes computed از اطلاعات مرخصی و نوع کار (text your VB logic)
+  - monthly_leave_quota_minutes (default: 1000, قابل تغییر)
+- منطق مشابه VB:
+  - محاسبه validWorkMinutes بر اساس monthIndex و تعطیلات
+  - محاسبه overwork/underwork/usedLeave/unusedLeave باتوجه به مقایسه ها (مطابق همان شروط Case در VB)
+  - خروجی: { validWorkMinutes, workDays, workHours, workMinutes, workMinutesAfterBreaks, totalAbsenceMinutes, usedLeaveMinutes, unusedLeaveMinutes, overWorkMinutes, underWorkMinutes }
+
+قابلیت تقویم سال مالی:
+- فرم تعریف سال مالی (modal): نام، از تاریخ، تا تاریخ، تعداد ماه پیش‌فرض (تا 12)
+- پس از ایجاد، امکان «تعریف تقویم سال مالی» در modal دیگر: نمایش 12 کارت (هر کارت = یک ماه) با:
+  - نام ماه (قابل ویرایش، پیش‌فرض ماه‌های شمسی)
+  - انتخاب تعداد روز ماه (پیش‌فرض مطابق شمسی)
+  - کلیک روی روزها برای علامت‌گذاری تعطیلی
+  - لیبل پایین هر کارت که بعد از تایید نشان می‌دهد: «تعداد روزهای کاری غیرتعطیل» و «مقدار ساعت کاری کل = X ساعت Y دقیقه» و نمایش معادل دقیقه.
+- پس از ذخیره، مقادیر در `fiscal_calendar_months` ثبت شوند.
+
+UI / صفحات و کامپوننت‌ها:
+- Dashboard header: تب «حقوق و دستمزد» همیشه فعال/قابل دسترسی.
+- Sidebox (سایدبار کوچک): منوهای زیر (هر کدام لیست/CRUD و modal create):
+  0. حقوق و دستمزد (صفحهٔ اصلی ماژول)
+  1. تعریف سال مالی (لیست سال‌ها، دکمهٔ ایجاد، ویرایش، حذف، تعریف تقویم)
+  2. اطلاعات پرسنل (لیست با ستون‌ها: نام، نام خانوادگی، کد ملی، تلفن همراه، کد بیمه؛ دکمهٔ ایجاد)
+     - فرم ایجاد (modal) با همه فیلدهای هویتی، تماس، تحصیلی، بانکی، مدارک (آپلود)
+     - اعتبارسنجی: نام‌ها required، national_id دقیقاً 10 رقم، phone موبایل 11 رقم، ایمیل صحیح، تصاویر با watermark (مهر شرکت و امضای مدیرعامل) — این مورد: قرار دادن watermark روی عکس پرسنلی یا امکان اضافه کردن watermark server-side هنگام آپلود
+  3. آیتم‌های حقوقی (لیست، ویرایش، حذف، create modal با code/title/formula)
+  4. حکم (orders) (لیست، create modal: وارد کردن national_id یا personnel_no و تاریخ حکم، جستجو و نمایش نام‌ها، انتخاب آیتم‌های حقوقی و مقدار هر کدام، ذخیره نهایی)
+  5. محاسبهٔ کارکرد (لیست افراد + ماه + کارکرد + روزهای کار + اضافه کاری + کم کاری)
+     - create modal: انتخاب ماه کارکرد، تاریخ شروع/پایان (پیش‌فرض اول و آخر ماه)، محاسبهٔ خودکار تعداد روزهای کاری غیرتعطیل + نمایش مقدار کار؛ سپس ورودی ساعت و دقیقه از کاربر و تبدیل به دقیقه؛ نمایش اختلافات (اضافه/کم کاری)؛ گرفتن اطلاعات مرخصی (روز + ساعت+دقیقه)
+- تمام فرم‌ها **modal** با دکمهٔ ذخیره و دکمهٔ بستن و ضربدر، و اعتبارسنجی سمت کلاینت و سرور.
+
+قابلیت‌های تکمیلی:
+- تولید فیش حقوقی از روی لیست حقوق و دستمزد (generate payslip) و ذخیرهٔ نهایی، آپشن تولید PDF و ارسال ایمیل/پرینت.
+- جدول محاسبهٔ آیتم‌های فیش حقوقی: امکان نوشتن فرمول ساده (مثلاً `base_salary / 30 * working_days`) و ارجاع فیلدها (base from contracts/حکم، working_days from worktime_entries).
+- قابلیت غیرفعال/فعال‌سازی پرسنل (با وارد کردن تاریخ پایان کار برای غیرفعال‌سازی).
+- لاگ تغییرات و ذخیرهٔ کاربر ایجاد/ویرایش.
+
+API endpoints (نمونه):
+- Auth: POST /api/auth/login, POST /api/auth/register, GET /api/auth/me
+- Fiscal Years: GET /api/fiscal-years, POST /api/fiscal-years, PUT /api/fiscal-years/:id, DELETE /api/fiscal-years/:id
+- Fiscal Months: GET /api/fiscal-years/:id/months, PUT /api/fiscal-months/:id
+- Employees: GET /api/employees, POST /api/employees, GET /api/employees/:id, PUT, DELETE
+- Payroll Items: GET /api/payroll-items, POST, PUT, DELETE
+- Orders: GET /api/orders, POST /api/orders, ...
+- Worktime Entries: GET /api/worktimes, POST /api/worktimes (این endpoint باید خروجی calculateMonthlyWork را اجرا کند و مقادیر را ذخیره کند)
+- Payroll Runs: POST /api/payrolls/generate, GET /api/payrolls, GET /api/payrolls/:id/pdf
+- Attachments: POST /api/attachments (upload to Supabase Storage), GET /api/attachments/:id
+
+مهاجرت‌ها و رفتار با DB موجود:
+1. ابتدا `prisma db pull` یا equivalent اجرا شود تا schema موجود خوانده شود.
+2. اگر مدل‌های مورد نیاز وجود ندارند، `prisma migrate` یا SQL create table scripts تولید و اجرا شود.
+3. اگر فیلدی موجود بوده اما نوع ناهماهنگ باشد، migration برای تغییر امن ایجاد شود (با backup).
+4. seed script برای نمونه داده: ماه‌های شمسی پیش‌فرض (فروردین..اسفند) و نقش admin نمونه.
+
+تست‌ها و معیار پذیرش (Acceptance criteria):
+- ایجاد/تعریف سال مالی و تقویم آن با ذخیرهٔ تعطیلات و محاسبهٔ روزهای کاری کار کند.
+- فرم ایجاد پرسنل همه فیلدهای اجباری را اعتبارسنجی کند و تصاویر مدارک آپلود و ذخیره شوند.
+- ایجاد آیتم حقوقی با فرمول و تخصیص آیتم به حکم/فیش کار کند.
+- محاسبهٔ کارکرد برای یک ماه مطابق منطق VB ورودی، خروجی درست تولید کند (واحدها به دقیقه تبدیل شوند).
+- تولید فیش حقوقی (gross, deductions, net) قابل مشاهده و دانلود PDF باشد.
+- تست یونیت برای توابع محاسباتی (`calculateMonthlyWork` و evaluation فرمول‌های آیتم‌ها) نوشته شده باشد.
+
+پیشنهادات فنی/عملیاتی:
+- برای فرمول‌ها از یک DSL ساده یا expression evaluator امن (مثل `mathjs` با sandbox) استفاده کنید تا اجرای کد دلخواه در سرور ممنوع شود.
+- برای تقویم شمسی از لایبرری‌های معتبر مثل `jalaali-js` یا `dayjs` با plugin jalali استفاده شود.
+- برای تصاویر: هنگام آپلود یک watermark server-side روی عکس پرسنلی بزنید (مِهر شرکت + امضای دیجیتال یا لایه placeholder) یا حداقل metadata ثبت شود.
+- UI باید RTL و بهینه برای موبایل باشد؛ modals با gesture-friendly controls.
+
+مستندات خروجی (deliverables):
+1. ریپازیتوری با دو پوشه `client/` و `server/`.
+2. README با مراحل راه‌اندازی (env variables، migrate، seed، run).
+3. اسکریپت‌های migration و seed (Prisma یا SQL).
+4. تست‌های واحد برای منطق محاسباتی.
+5. فایل `design-spec.md` مختصر برای توضیح اجزای UI و interaction‌ها (modal flows).
+6. نمونه درخواست API و پاسخ‌ها (Postman collection یا OpenAPI spec).
+
+اطمینان‌خاطر به اجراکننده (پیغام برای Replit agent):
+- قبل از اجرای هر مایگریشن، از دیتابیس backup بگیرید یا دستور `prisma migrate --create-only` را پیشنهاد کنید و در حالت production فقط `migrate deploy` اجرا شود.
+- اگر تیبل/فیلد ای وجود داشته باشد که با مدل ما تداخل دارد، ابتدا گزارش تفاوت‌ها (diff) را ارائه کن و منتظر تایید نداشته باش — به‌جای آن، سِدِفالت امن بزن: ایجاد migration پیشنهادی در یک شاخه dev و لاگ تغییرات.
+
+پایان پیام — فرمت ارسال:
+- لطفاً این کار را به عنوان یک PR اولیه اجرا کن. در PR توضیح بده چه جداولی به‌صورت خودکار ایجاد شده و چه چیزهایی نیاز به بازبینی دستی دارد. لاگ اجرای `prisma db pull` و `prisma migrate` را اضافه کن.
